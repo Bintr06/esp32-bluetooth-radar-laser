@@ -1,0 +1,871 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <DHT.h>
+#include <BluetoothSerial.h>
+#include <math.h>
+
+#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+#error "Bluetooth khong duoc bat tren board ESP32 nay! Hay kiem tra Partition / Board config."
+#endif
+
+// --- CẤU HÌNH CHÂN PHẦN CỨNG ---
+#define PIN_SERVO_SCAN  18  // Servo 1 (GPIO 18): quét liên tục
+#define PIN_SERVO_AIM   19  // Servo 2 (GPIO 19): xoay laser theo mục tiêu
+#define PIN_LASER       23  // Chân S Laser KY-008 (GPIO 23) - MẶC ĐỊNH TẮT
+#define PIN_TRIG        5   // HC-SR04 Trig (GPIO 5)
+#define PIN_ECHO        17  // HC-SR04 Echo (GPIO 17 - qua cầu phân áp 1kΩ / 2.2kΩ)
+#define PIN_BUZZER      16  // Buzzer + (RX2 / GPIO 16), chân - nối GND
+#define PIN_DHT         4   // DHT11 DATA (GPIO 4), VCC -> 3V3, GND -> GND
+
+#define DHT_TYPE        DHT11
+#define LCD_SDA         21  // LCD SDA (GPIO 21)
+#define LCD_SCL         22  // LCD SCL (GPIO 22)
+
+// --- THÔNG SỐ HÌNH HỌC & HIỆU CHỈNH CƠ KHÍ ---
+#define LASER_FORWARD_OFFSET_CM  2.5f   // Laser đặt phía trước Radar 2.5cm (trục +Y)
+#define SERVO_X_SIGN             -1.0f  // -1.0f: 0° bên trái (-X), 180° bên phải (+X)
+#define SCAN_DIR_COMPENSATION    1.5f   // Bù trễ cơ khí servo MG90S theo chiều quét (độ)
+#define LASER_TRIM_DEG           0.0f   // Chỉnh +/- độ nếu cánh tay servo laser hơi lệch ở 90°
+
+#define SERVO_FREQ          50
+#define SERVO_RES           12
+#define SCAN_MIN_ANGLE      25
+#define SCAN_MAX_ANGLE      155
+#define SCAN_STEP_DEG       3
+#define IDLE_AIM_ANGLE      90
+#define AIM_DEADBAND_DEG    1
+#define BEEP_DURATION       150
+#define BT_DEVICE_NAME      "ESP32_Radar_BT"
+
+// Giới hạn khoảng cách (cm)
+#define PHYSICAL_MIN_CM     2.0f
+#define PHYSICAL_MAX_CM     400.0f
+#define RANGE_MIN_CM        10.0f
+#define RANGE_MAX_CM        400.0f
+#define DEFAULT_RANGE_CM    20.0f   // Mặc định tầm quét 20cm
+
+// --- CHU KỲ THỰC THI (NON-BLOCKING) ---
+#define SERVO_INTERVAL_MS   45
+#define SONAR_SETTLE_MS     18
+#define SONAR_TIMEOUT_MIN   6000UL
+#define SONAR_TIMEOUT_MAX   24000UL
+#define DHT_INTERVAL_MS     2500
+#define LCD_INTERVAL_MS     200
+#define BT_JSON_INTERVAL_MS 150
+
+// --- THÔNG SỐ TRACKING MỤC TIÊU ---
+#define MAX_TARGETS         4
+#define MATCH_ANGLE_TOL     25.0f   // Gom trọn chùm sóng 15° của HC-SR04 thành 1 vật thể
+#define MATCH_DIST_TOL      12.0f   // Không tách ngón tay và bàn tay thành 2 mục tiêu riêng
+#define TARGET_LOST_MS      2000UL  // Sau 2s không thấy -> chuyển trạng thái LOST
+#define TARGET_TIMEOUT_MS   5000UL  // Sau 5s không thấy -> tự động xóa mục tiêu
+
+#define BT_BUFFER_MAX       64
+#define JSON_BUFFER_MAX     768
+
+BluetoothSerial SerialBT;
+DHT dht(PIN_DHT, DHT_TYPE);
+LiquidCrystal_I2C* lcd = nullptr;
+uint8_t lcdAddr = 0;
+
+// --- CẤU TRÚC DỮ LIỆU MỤC TIÊU ---
+enum TargetStatus : uint8_t {
+  STATUS_NEW = 0,
+  STATUS_TRACKING,
+  STATUS_LOST
+};
+
+struct Target {
+  bool active;
+  char id[6];                 // "T001"
+  float angle;                // Góc tâm từ Radar đến vật (độ)
+  float laserAngle;           // Góc quay servo Laser đã bù parallax 2.5cm (độ)
+  float distanceCm;           // Khoảng cách tâm từ Radar đến vật (cm)
+  float laserDistanceCm;      // Khoảng cách từ Laser đến vật (cm)
+
+  // Bộ tích lũy cho lượt quét hiện tại
+  float sweepSumAngle;
+  float sweepSumDist;
+  uint8_t sweepHitCount;
+  bool sweepUpdated;
+
+  TargetStatus status;
+  unsigned long firstDetectedAt;
+  unsigned long lastDetectedAt;
+  unsigned long lastSeenSweepId;
+};
+
+Target targets[MAX_TARGETS];
+uint16_t nextTargetSeq = 1;
+
+// --- CHẾ ĐỘ CHỌN MỤC TIÊU ---
+enum SelectionMode : uint8_t {
+  SEL_NEWEST = 0,
+  SEL_NEAREST,
+  SEL_MANUAL
+};
+
+SelectionMode selectionMode = SEL_NEAREST;
+char selectedTargetId[6] = "";
+
+// --- TRẠNG THÁI HỆ THỐNG ---
+bool scanEnabled = true;
+bool manualMode = false;
+bool manualLaserState = false;
+bool autoLaserActive = false;
+bool manualAimLocked = false;
+int currentAimAngle = IDLE_AIM_ANGLE;
+float radarRangeCm = DEFAULT_RANGE_CM;
+
+int scanAngle = SCAN_MIN_ANGLE;
+int scanStep = SCAN_STEP_DEG;
+unsigned long sweepId = 1;
+bool measuredAtCurrentAngle = false;
+
+bool buzzerActive = false;
+unsigned long beepStartAt = 0;
+
+unsigned long lastScanMove = 0;
+unsigned long lastDht = 0;
+unsigned long lastLcd = 0;
+unsigned long lastBtJson = 0;
+
+float lastCm = -1.0f;
+float pendingAngle = -1.0f;   // Bộ lọc xác nhận 2 nhịp liên tiếp chống nhiễu đơn điểm
+float pendingDist = -1.0f;
+float tempC = NAN;
+float humPct = NAN;
+float soundSpeedMs = 343.0f;
+
+// --- GIÁM SÁT BLUETOOTH ---
+bool btConnected = false;
+char btBuffer[BT_BUFFER_MAX];
+uint8_t btBufferLen = 0;
+char jsonBuf[JSON_BUFFER_MAX];
+
+// --- HÀM TIỆN ÍCH ---
+inline const char* statusToStr(TargetStatus s) {
+  switch (s) {
+    case STATUS_NEW:      return "NEW";
+    case STATUS_TRACKING: return "TRACKING";
+    default:              return "LOST";
+  }
+}
+
+inline const char* selectionModeToStr(SelectionMode m) {
+  switch (m) {
+    case SEL_NEWEST:  return "NEWEST";
+    case SEL_NEAREST: return "NEAREST";
+    case SEL_MANUAL:  return "MANUAL";
+    default:          return "NEAREST";
+  }
+}
+
+inline bool getEffectiveLaserState() {
+  return manualMode ? manualLaserState : (manualLaserState || autoLaserActive);
+}
+
+inline void applyLaserOutput() {
+  digitalWrite(PIN_LASER, getEffectiveLaserState() ? HIGH : LOW);
+}
+
+// Tính góc servo B & khoảng cách b khi Laser đặt phía trước Radar 2.5cm (trục +Y)
+void computeLaserParallax(float angleADeg, float distACm, float& angleBDeg, float& distBCm) {
+  float radA = angleADeg * (PI / 180.0f);
+  float targetX = SERVO_X_SIGN * distACm * cosf(radA);
+  float targetY = distACm * sinf(radA);
+
+  float dy = targetY - LASER_FORWARD_OFFSET_CM;
+  if (dy < 0.5f) dy = 0.5f;
+
+  distBCm = sqrtf(targetX * targetX + dy * dy);
+  float rawDeg = atan2f(dy, SERVO_X_SIGN * targetX) * (180.0f / PI);
+  angleBDeg = constrain(rawDeg + LASER_TRIM_DEG, 0.0f, 180.0f);
+}
+
+inline uint32_t angleToDuty(int angle) {
+  angle = constrain(angle, 0, 180);
+  uint32_t pulseUs = 500UL + ((uint32_t)angle * 1900UL) / 180UL;
+  const uint32_t maxDuty = (1UL << SERVO_RES) - 1;
+  return (uint32_t)((pulseUs * (uint64_t)maxDuty) / 20000ULL);
+}
+
+inline void writeServo(int pin, int angle) {
+  ledcWrite(pin, angleToDuty(angle));
+}
+
+// Quay Servo Laser tới mục tiêu NGAY LẬP TỨC
+void aimServoImmediate(float nextLaserAngle) {
+  int nextAngle = constrain((int)roundf(nextLaserAngle), 0, 180);
+  if (abs(nextAngle - currentAimAngle) >= AIM_DEADBAND_DEG) {
+    currentAimAngle = nextAngle;
+    writeServo(PIN_SERVO_AIM, currentAimAngle);
+  }
+}
+
+void updateSoundSpeed() {
+  if (!isnan(tempC) && !isnan(humPct)) {
+    soundSpeedMs = 331.4f + (0.606f * tempC) + (0.0124f * humPct);
+  } else {
+    soundSpeedMs = 343.0f;
+  }
+}
+
+void readDhtSensor() {
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+  if (!isnan(h) && !isnan(t)) {
+    humPct = h;
+    tempC = t;
+    updateSoundSpeed();
+  }
+}
+
+inline unsigned long getDynamicSonarTimeoutUs() {
+  float speedCmPerUs = soundSpeedMs * 0.0001f;
+  unsigned long timeoutUs = (unsigned long)(((radarRangeCm + 15.0f) * 2.0f) / speedCmPerUs);
+  return constrain(timeoutUs, SONAR_TIMEOUT_MIN, SONAR_TIMEOUT_MAX);
+}
+
+float readDistanceCm() {
+  digitalWrite(PIN_TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(PIN_TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(PIN_TRIG, LOW);
+
+  unsigned long duration = pulseIn(PIN_ECHO, HIGH, getDynamicSonarTimeoutUs());
+  if (duration == 0) return -1.0f;
+
+  float dist = (duration * (soundSpeedMs * 0.0001f)) * 0.5f;
+  if (dist < PHYSICAL_MIN_CM || dist > PHYSICAL_MAX_CM) return -1.0f;
+  return dist;
+}
+
+uint8_t findI2CAddress() {
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) return addr;
+  }
+  return 0;
+}
+
+void triggerBeep(unsigned long now) {
+  digitalWrite(PIN_BUZZER, HIGH);
+  buzzerActive = true;
+  beepStartAt = now;
+}
+
+inline void sendLineBT(const char* line) {
+  if (SerialBT.hasClient()) {
+    SerialBT.println(line);
+  }
+}
+
+// --- QUẢN LÝ TRACKING MỤC TIÊU ---
+int findTargetIndexById(const char* id) {
+  if (id == nullptr || id[0] == '\0') return -1;
+  for (int i = 0; i < MAX_TARGETS; i++) {
+    if (targets[i].active && strcmp(targets[i].id, id) == 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void updateSelectedTarget() {
+  int chosenIdx = -1;
+
+  if (selectionMode == SEL_MANUAL) {
+    int idx = findTargetIndexById(selectedTargetId);
+    if (idx < 0) {
+      selectedTargetId[0] = '\0';
+    } else {
+      chosenIdx = idx;
+    }
+  } else if (selectionMode == SEL_NEWEST) {
+    unsigned long newestTime = 0;
+    for (int i = 0; i < MAX_TARGETS; i++) {
+      if (!targets[i].active) continue;
+      if (chosenIdx < 0 || targets[i].firstDetectedAt >= newestTime) {
+        newestTime = targets[i].firstDetectedAt;
+        chosenIdx = i;
+      }
+    }
+    if (chosenIdx >= 0) {
+      strcpy(selectedTargetId, targets[chosenIdx].id);
+    } else {
+      selectedTargetId[0] = '\0';
+    }
+  } else if (selectionMode == SEL_NEAREST) {
+    float minDist = 99999.0f;
+    for (int i = 0; i < MAX_TARGETS; i++) {
+      if (!targets[i].active) continue;
+      if (targets[i].distanceCm < minDist) {
+        minDist = targets[i].distanceCm;
+        chosenIdx = i;
+      }
+    }
+    if (chosenIdx >= 0) {
+      strcpy(selectedTargetId, targets[chosenIdx].id);
+    } else {
+      selectedTargetId[0] = '\0';
+    }
+  }
+
+  if (chosenIdx >= 0) {
+    if (!manualAimLocked) {
+      aimServoImmediate(targets[chosenIdx].laserAngle);
+    }
+    autoLaserActive = !manualMode;
+  } else {
+    autoLaserActive = false;
+    if (!manualMode && !manualAimLocked) {
+      aimServoImmediate(IDLE_AIM_ANGLE);
+    }
+  }
+  applyLaserOutput();
+}
+
+void pruneTargetsOutsideRange() {
+  for (int i = 0; i < MAX_TARGETS; i++) {
+    if (targets[i].active && targets[i].distanceCm > radarRangeCm) {
+      targets[i].active = false;
+    }
+  }
+  updateSelectedTarget();
+}
+
+// Kiểm tra và tự động xóa mục tiêu nếu không thấy lại sau TARGET_TIMEOUT_MS (3 giây)
+void expireStaleTargets(unsigned long now) {
+  bool changed = false;
+  for (int i = 0; i < MAX_TARGETS; i++) {
+    if (!targets[i].active) continue;
+
+    unsigned long elapsed = now - targets[i].lastDetectedAt;
+    if (elapsed >= TARGET_TIMEOUT_MS) {
+      targets[i].active = false;
+      changed = true;
+    } else if (elapsed >= TARGET_LOST_MS && targets[i].status != STATUS_LOST) {
+      targets[i].status = STATUS_LOST;
+    }
+  }
+
+  if (changed) {
+    updateSelectedTarget();
+  }
+}
+
+void processDetection(float trueAngleA, float distACm, unsigned long now) {
+  if (distACm < PHYSICAL_MIN_CM || distACm > radarRangeCm) {
+    pendingAngle = -1.0f;
+    pendingDist = -1.0f;
+    return;
+  }
+
+  // 1. Tìm vật thể đã tồn tại khớp nhất
+  int bestIdx = -1;
+  float bestScore = 99999.0f;
+
+  for (int i = 0; i < MAX_TARGETS; i++) {
+    if (!targets[i].active) continue;
+
+    float dAngle = fabsf(trueAngleA - targets[i].angle);
+    float dDist  = fabsf(distACm - targets[i].distanceCm);
+
+    if (dAngle <= MATCH_ANGLE_TOL && dDist <= MATCH_DIST_TOL) {
+      float score = dAngle + dDist;
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+  }
+
+  // 2. Nếu khớp -> làm mới bộ đếm 3 giây và gom điểm đo lượt mới
+  if (bestIdx >= 0) {
+    pendingAngle = -1.0f;
+    pendingDist = -1.0f;
+
+    Target& t = targets[bestIdx];
+    t.lastDetectedAt = now;
+
+    if (t.lastSeenSweepId != sweepId) {
+      t.sweepSumAngle = trueAngleA;
+      t.sweepSumDist = distACm;
+      t.sweepHitCount = 1;
+      t.sweepUpdated = true;
+      t.lastSeenSweepId = sweepId;
+      t.status = STATUS_TRACKING;
+    } else {
+      t.sweepSumAngle += trueAngleA;
+      t.sweepSumDist += distACm;
+      t.sweepHitCount++;
+      t.sweepUpdated = true;
+
+      if (t.status == STATUS_NEW) {
+        t.angle = t.sweepSumAngle / t.sweepHitCount;
+        t.distanceCm = t.sweepSumDist / t.sweepHitCount;
+        computeLaserParallax(t.angle, t.distanceCm, t.laserAngle, t.laserDistanceCm);
+        updateSelectedTarget();
+      }
+    }
+    return;
+  }
+
+  // 3. Bộ lọc 2 nhịp liên tiếp: loại bỏ tia phản xạ rìa/nhiễu đơn điểm trước khi tạo mục tiêu mới
+  if (pendingDist < 0.0f || fabsf(trueAngleA - pendingAngle) > 12.0f || fabsf(distACm - pendingDist) > 6.0f) {
+    pendingAngle = trueAngleA;
+    pendingDist = distACm;
+    return;
+  }
+
+  float confirmedAngle = (pendingAngle + trueAngleA) * 0.5f;
+  float confirmedDist = (pendingDist + distACm) * 0.5f;
+  pendingAngle = -1.0f;
+  pendingDist = -1.0f;
+
+  // 4. Tạo mục tiêu mới, kêu còi và quay laser chiếu ngay lập tức
+  int freeIdx = -1;
+  for (int i = 0; i < MAX_TARGETS; i++) {
+    if (!targets[i].active) {
+      freeIdx = i;
+      break;
+    }
+  }
+  if (freeIdx < 0) {
+    unsigned long oldestTime = 0xFFFFFFFFUL;
+    for (int i = 0; i < MAX_TARGETS; i++) {
+      if (targets[i].lastDetectedAt < oldestTime) {
+        oldestTime = targets[i].lastDetectedAt;
+        freeIdx = i;
+      }
+    }
+  }
+  if (freeIdx < 0) return;
+
+  Target& nt = targets[freeIdx];
+  memset(&nt, 0, sizeof(Target));
+  nt.active = true;
+  snprintf(nt.id, sizeof(nt.id), "T%03u", nextTargetSeq++);
+  if (nextTargetSeq > 999) nextTargetSeq = 1;
+
+  nt.angle = confirmedAngle;
+  nt.distanceCm = confirmedDist;
+  computeLaserParallax(nt.angle, nt.distanceCm, nt.laserAngle, nt.laserDistanceCm);
+
+  nt.sweepSumAngle = confirmedAngle * 2.0f;
+  nt.sweepSumDist = confirmedDist * 2.0f;
+  nt.sweepHitCount = 2;
+  nt.sweepUpdated = false;
+
+  nt.status = STATUS_NEW;
+  nt.firstDetectedAt = now;
+  nt.lastDetectedAt = now;
+  nt.lastSeenSweepId = sweepId;
+
+  if (!manualMode) {
+    triggerBeep(now);
+  }
+
+  updateSelectedTarget();
+}
+
+// Chốt tâm mục tiêu mới sau mỗi lượt quét
+void onSweepCompleted(unsigned long completedSweepId) {
+  for (int i = 0; i < MAX_TARGETS; i++) {
+    if (!targets[i].active) continue;
+
+    Target& t = targets[i];
+    if (t.lastSeenSweepId == completedSweepId && t.sweepUpdated && t.sweepHitCount > 0) {
+      t.angle = t.sweepSumAngle / t.sweepHitCount;
+      t.distanceCm = t.sweepSumDist / t.sweepHitCount;
+      computeLaserParallax(t.angle, t.distanceCm, t.laserAngle, t.laserDistanceCm);
+      t.sweepUpdated = false;
+    }
+  }
+
+  updateSelectedTarget();
+}
+
+// --- XUẤT JSON GỌN CHO ỨNG DỤNG ---
+void sendRadarUpdateJson() {
+  if (!SerialBT.hasClient()) return;
+
+  char tempStr[12];
+  char humStr[12];
+  if (isnan(tempC)) strcpy(tempStr, "null");
+  else snprintf(tempStr, sizeof(tempStr), "%.1f", tempC);
+
+  if (isnan(humPct)) strcpy(humStr, "null");
+  else snprintf(humStr, sizeof(humStr), "%.0f", humPct);
+
+  int pos = snprintf(
+    jsonBuf, sizeof(jsonBuf),
+    "{\"type\":\"RADAR_UPDATE\",\"mode\":\"%s\",\"scanEnabled\":%s,\"laserState\":%s,"
+    "\"scanAngle\":%d,\"aimAngle\":%d,\"distanceCm\":%.1f,"
+    "\"temperature\":%s,\"humidity\":%s,\"soundSpeedMs\":%.2f,\"radarRangeCm\":%.0f,"
+    "\"selectedTargetId\":\"%s\",\"selectionMode\":\"%s\",\"targets\":[",
+    manualMode ? "MANUAL" : "AUTO",
+    scanEnabled ? "true" : "false",
+    getEffectiveLaserState() ? "true" : "false",
+    scanAngle,
+    currentAimAngle,
+    lastCm,
+    tempStr,
+    humStr,
+    soundSpeedMs,
+    radarRangeCm,
+    selectedTargetId,
+    selectionModeToStr(selectionMode)
+  );
+
+  bool first = true;
+  for (int i = 0; i < MAX_TARGETS; i++) {
+    if (!targets[i].active) continue;
+    if (pos >= (int)sizeof(jsonBuf) - 160) break;
+
+    pos += snprintf(
+      jsonBuf + pos, sizeof(jsonBuf) - pos,
+      "%s{\"id\":\"%s\",\"angle\":%.1f,\"laserAngle\":%.1f,"
+      "\"distanceCm\":%.1f,\"laserDistanceCm\":%.1f,\"status\":\"%s\"}",
+      first ? "" : ",",
+      targets[i].id,
+      targets[i].angle,
+      targets[i].laserAngle,
+      targets[i].distanceCm,
+      targets[i].laserDistanceCm,
+      statusToStr(targets[i].status)
+    );
+    first = false;
+  }
+
+  snprintf(jsonBuf + pos, sizeof(jsonBuf) - pos, "]}");
+  SerialBT.println(jsonBuf);
+}
+
+// --- GIÁM SÁT KẾT NỐI BLUETOOTH ---
+void checkBluetoothConnection() {
+  bool clientNow = SerialBT.hasClient();
+  if (clientNow && !btConnected) {
+    btConnected = true;
+    btBufferLen = 0;
+    sendLineBT("{\"type\":\"BT_STATUS\",\"status\":\"CONNECTED\",\"device\":\"ESP32_Radar_BT\"}");
+    sendRadarUpdateJson();
+  } else if (!clientNow && btConnected) {
+    btConnected = false;
+    btBufferLen = 0;
+    manualLaserState = false;
+    autoLaserActive = false;
+    applyLaserOutput();
+  }
+}
+
+// --- XỬ LÝ LỆNH BLUETOOTH ---
+void handleBluetoothCommand(char* rawCmd, unsigned long now) {
+  while (*rawCmd == ' ' || *rawCmd == '\t') rawCmd++;
+  size_t len = strlen(rawCmd);
+  while (len > 0 && (rawCmd[len - 1] == ' ' || rawCmd[len - 1] == '\t')) {
+    rawCmd[--len] = '\0';
+  }
+  if (len == 0) return;
+
+  for (size_t i = 0; i < len; i++) {
+    rawCmd[i] = (char)toupper((unsigned char)rawCmd[i]);
+  }
+
+  char resp[140];
+
+  if (strcmp(rawCmd, "STATUS") == 0) {
+    sendRadarUpdateJson();
+  } else if (strcmp(rawCmd, "SCAN ON") == 0) {
+    scanEnabled = true;
+    sendLineBT("{\"type\":\"ACK\",\"command\":\"SCAN_ON\",\"ok\":true,\"scanEnabled\":true}");
+  } else if (strcmp(rawCmd, "SCAN OFF") == 0) {
+    scanEnabled = false;
+    lastCm = -1.0f;
+    pendingAngle = -1.0f;
+    pendingDist = -1.0f;
+    sendLineBT("{\"type\":\"ACK\",\"command\":\"SCAN_OFF\",\"ok\":true,\"scanEnabled\":false}");
+  } else if (strcmp(rawCmd, "AUTO") == 0) {
+    manualMode = false;
+    manualAimLocked = false;
+    updateSelectedTarget();
+    sendLineBT("{\"type\":\"ACK\",\"command\":\"AUTO\",\"ok\":true}");
+  } else if (strcmp(rawCmd, "MANUAL") == 0) {
+    manualMode = true;
+    autoLaserActive = false;
+    applyLaserOutput();
+    sendLineBT("{\"type\":\"ACK\",\"command\":\"MANUAL\",\"ok\":true}");
+  } else if (strcmp(rawCmd, "NEWEST") == 0) {
+    selectionMode = SEL_NEWEST;
+    manualAimLocked = false;
+    updateSelectedTarget();
+    snprintf(resp, sizeof(resp),
+             "{\"type\":\"ACK\",\"command\":\"NEWEST\",\"ok\":true,\"selectedTargetId\":\"%s\"}",
+             selectedTargetId);
+    sendLineBT(resp);
+  } else if (strcmp(rawCmd, "NEAREST") == 0) {
+    selectionMode = SEL_NEAREST;
+    manualAimLocked = false;
+    updateSelectedTarget();
+    snprintf(resp, sizeof(resp),
+             "{\"type\":\"ACK\",\"command\":\"NEAREST\",\"ok\":true,\"selectedTargetId\":\"%s\"}",
+             selectedTargetId);
+    sendLineBT(resp);
+  } else if (strncmp(rawCmd, "SELECT", 6) == 0) {
+    const char* arg = rawCmd + 6;
+    while (*arg == ' ') arg++;
+    if (*arg == '\0') {
+      sendLineBT("{\"type\":\"ACK\",\"command\":\"SELECT\",\"ok\":false,\"error\":\"MISSING_ID\"}");
+      return;
+    }
+    int idx = findTargetIndexById(arg);
+    if (idx < 0) {
+      sendLineBT("{\"type\":\"ACK\",\"command\":\"SELECT\",\"ok\":false,\"error\":\"TARGET_NOT_FOUND\"}");
+      return;
+    }
+    selectionMode = SEL_MANUAL;
+    manualAimLocked = false;
+    strcpy(selectedTargetId, targets[idx].id);
+    aimServoImmediate(targets[idx].laserAngle);
+
+    snprintf(resp, sizeof(resp),
+             "{\"type\":\"ACK\",\"command\":\"SELECT\",\"ok\":true,\"selectedTargetId\":\"%s\",\"aimAngle\":%d}",
+             selectedTargetId, currentAimAngle);
+    sendLineBT(resp);
+  } else if (strncmp(rawCmd, "RANGE", 5) == 0) {
+    const char* arg = rawCmd + 5;
+    while (*arg == ' ') arg++;
+    if (*arg == '\0') {
+      sendLineBT("{\"type\":\"ACK\",\"command\":\"RANGE\",\"ok\":false,\"error\":\"MISSING_VALUE\"}");
+      return;
+    }
+    char* endPtr = nullptr;
+    float val = strtof(arg, &endPtr);
+    if (endPtr == arg || *endPtr != '\0' || val < RANGE_MIN_CM || val > RANGE_MAX_CM) {
+      sendLineBT("{\"type\":\"ACK\",\"command\":\"RANGE\",\"ok\":false,\"error\":\"OUT_OF_RANGE_10_400\"}");
+      return;
+    }
+    radarRangeCm = val;
+    pruneTargetsOutsideRange();
+    snprintf(resp, sizeof(resp),
+             "{\"type\":\"ACK\",\"command\":\"RANGE\",\"ok\":true,\"radarRangeCm\":%.0f}",
+             radarRangeCm);
+    sendLineBT(resp);
+  } else if (strncmp(rawCmd, "AIM", 3) == 0) {
+    const char* arg = rawCmd + 3;
+    while (*arg == ' ') arg++;
+    char* endPtr = nullptr;
+    long val = strtol(arg, &endPtr, 10);
+    if (endPtr == arg || *endPtr != '\0') {
+      sendLineBT("{\"type\":\"ACK\",\"command\":\"AIM\",\"ok\":false,\"error\":\"INVALID_ANGLE\"}");
+      return;
+    }
+    manualAimLocked = true;
+    currentAimAngle = constrain((int)val, 0, 180);
+    writeServo(PIN_SERVO_AIM, currentAimAngle);
+    snprintf(resp, sizeof(resp),
+             "{\"type\":\"ACK\",\"command\":\"AIM\",\"ok\":true,\"angle\":%d}", currentAimAngle);
+    sendLineBT(resp);
+  } else if (strcmp(rawCmd, "LASER ON") == 0) {
+    manualLaserState = true;
+    applyLaserOutput();
+    sendLineBT("{\"type\":\"ACK\",\"command\":\"LASER_ON\",\"ok\":true,\"laserState\":true}");
+  } else if (strcmp(rawCmd, "LASER OFF") == 0) {
+    manualLaserState = false;
+    autoLaserActive = false;
+    applyLaserOutput();
+    sendLineBT("{\"type\":\"ACK\",\"command\":\"LASER_OFF\",\"ok\":true,\"laserState\":false}");
+  } else if (strcmp(rawCmd, "BEEP") == 0) {
+    triggerBeep(now);
+    sendLineBT("{\"type\":\"ACK\",\"command\":\"BEEP\",\"ok\":true}");
+  } else if (strcmp(rawCmd, "PING") == 0) {
+    snprintf(resp, sizeof(resp), "{\"type\":\"PONG\",\"time\":%lu}", now);
+    sendLineBT(resp);
+  } else {
+    sendLineBT("{\"type\":\"ACK\",\"ok\":false,\"error\":\"UNKNOWN_COMMAND\"}");
+  }
+}
+
+void pollBluetooth(unsigned long now) {
+  while (SerialBT.available()) {
+    char c = (char)SerialBT.read();
+    if (c == '\n' || c == '\r') {
+      if (btBufferLen > 0) {
+        btBuffer[btBufferLen] = '\0';
+        handleBluetoothCommand(btBuffer, now);
+        btBufferLen = 0;
+      }
+    } else {
+      if (btBufferLen < BT_BUFFER_MAX - 1) {
+        btBuffer[btBufferLen++] = c;
+      } else {
+        btBufferLen = 0;
+        sendLineBT("{\"type\":\"ACK\",\"ok\":false,\"error\":\"BUFFER_OVERFLOW\"}");
+      }
+    }
+  }
+}
+
+// --- CẬP NHẬT LCD I2C ---
+// Dòng 1: Góc Radar (A), Góc Laser (B), Khoảng cách từ Laser tới mục tiêu (D)
+// Dòng 2: Nhiệt độ (°C) & Vận tốc âm thanh (m/s)
+void updateLcd() {
+  if (lcd == nullptr || lcdAddr == 0) return;
+
+  char raw0[17];
+  char raw1[17];
+  char line0[17];
+  char line1[17];
+
+  int selIdx = findTargetIndexById(selectedTargetId);
+  if (selIdx >= 0) {
+    snprintf(raw0, sizeof(raw0), "A:%.0f B:%d D:%.0fcm",
+             targets[selIdx].angle, currentAimAngle, targets[selIdx].laserDistanceCm);
+  } else if (!scanEnabled) {
+    snprintf(raw0, sizeof(raw0), "A:%d B:%d PAUSE", scanAngle, currentAimAngle);
+  } else if (lastCm < 0.0f) {
+    snprintf(raw0, sizeof(raw0), "A:%d B:%d D:--cm", scanAngle, currentAimAngle);
+  } else {
+    float curLaserAng, curLaserDist;
+    computeLaserParallax((float)scanAngle, lastCm, curLaserAng, curLaserDist);
+    snprintf(raw0, sizeof(raw0), "A:%d B:%d D:%.0fcm", scanAngle, currentAimAngle, curLaserDist);
+  }
+
+  if (isnan(tempC)) {
+    snprintf(raw1, sizeof(raw1), "--.-C %.1fm/s", soundSpeedMs);
+  } else {
+    snprintf(raw1, sizeof(raw1), "%.1fC %.1fm/s", tempC, soundSpeedMs);
+  }
+
+  snprintf(line0, sizeof(line0), "%-16s", raw0);
+  snprintf(line1, sizeof(line1), "%-16s", raw1);
+
+  lcd->setCursor(0, 0);
+  lcd->print(line0);
+
+  lcd->setCursor(0, 1);
+  lcd->print(line1);
+}
+
+void setup() {
+  Serial.begin(115200);
+  memset(targets, 0, sizeof(targets));
+
+  pinMode(PIN_LASER, OUTPUT);
+  digitalWrite(PIN_LASER, LOW);
+
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+
+  pinMode(PIN_TRIG, OUTPUT);
+  pinMode(PIN_ECHO, INPUT);
+  digitalWrite(PIN_TRIG, LOW);
+
+  Wire.begin(LCD_SDA, LCD_SCL);
+  lcdAddr = findI2CAddress();
+  if (lcdAddr != 0) {
+    lcd = new LiquidCrystal_I2C(lcdAddr, 16, 2);
+    lcd->init();
+    lcd->backlight();
+    lcd->clear();
+    lcd->setCursor(0, 0);
+    lcd->print("BT RADAR READY");
+    lcd->setCursor(0, 1);
+    lcd->print(BT_DEVICE_NAME);
+  }
+
+  dht.begin();
+
+  ledcAttach(PIN_SERVO_SCAN, SERVO_FREQ, SERVO_RES);
+  writeServo(PIN_SERVO_SCAN, scanAngle);
+  delay(200);
+
+  ledcAttach(PIN_SERVO_AIM, SERVO_FREQ, SERVO_RES);
+  writeServo(PIN_SERVO_AIM, currentAimAngle);
+
+  if (!SerialBT.begin(BT_DEVICE_NAME)) {
+    Serial.println("Khoi tao BluetoothSerial that bai!");
+  } else {
+    Serial.print("Bluetooth da san sang: ");
+    Serial.println(BT_DEVICE_NAME);
+  }
+
+  delay(800);
+  readDhtSensor();
+  lastDht = millis();
+  lastScanMove = millis();
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // 1. Bluetooth: kiểm tra kết nối & đọc lệnh
+  checkBluetoothConnection();
+  pollBluetooth(now);
+
+  // 2. Tắt buzzer sau BEEP_DURATION
+  if (buzzerActive && (now - beepStartAt >= BEEP_DURATION)) {
+    buzzerActive = false;
+    digitalWrite(PIN_BUZZER, LOW);
+  }
+
+  // 3. Tự động xóa mục tiêu nếu không thấy lại sau 3 giây (TARGET_TIMEOUT_MS)
+  expireStaleTargets(now);
+
+  // 4. Đọc DHT11 mỗi 2500ms và hiệu chỉnh vận tốc âm thanh
+  if (now - lastDht >= DHT_INTERVAL_MS) {
+    lastDht = now;
+    readDhtSensor();
+  } else if (scanEnabled) {
+    // 5. Nhích góc Servo quét theo chu kỳ SERVO_INTERVAL_MS
+    if (now - lastScanMove >= SERVO_INTERVAL_MS) {
+      lastScanMove = now;
+      measuredAtCurrentAngle = false;
+      scanAngle += scanStep;
+
+      if (scanAngle >= SCAN_MAX_ANGLE) {
+        scanAngle = SCAN_MAX_ANGLE;
+        writeServo(PIN_SERVO_SCAN, scanAngle);
+        onSweepCompleted(sweepId);
+        sweepId++;
+        scanStep = -SCAN_STEP_DEG;
+      } else if (scanAngle <= SCAN_MIN_ANGLE) {
+        scanAngle = SCAN_MIN_ANGLE;
+        writeServo(PIN_SERVO_SCAN, scanAngle);
+        onSweepCompleted(sweepId);
+        sweepId++;
+        scanStep = SCAN_STEP_DEG;
+      } else {
+        writeServo(PIN_SERVO_SCAN, scanAngle);
+      }
+    }
+
+    // 6. Sau khi servo ổn định SONAR_SETTLE_MS tại góc mới, đo khoảng cách
+    if (!measuredAtCurrentAngle && (now - lastScanMove >= SONAR_SETTLE_MS)) {
+      measuredAtCurrentAngle = true;
+      lastCm = readDistanceCm();
+
+      // Bù độ trễ góc cơ khí MG90S theo chiều quét
+      float trueAngleA = (float)scanAngle + ((scanStep > 0) ? -SCAN_DIR_COMPENSATION : SCAN_DIR_COMPENSATION);
+      trueAngleA = constrain(trueAngleA, (float)SCAN_MIN_ANGLE, (float)SCAN_MAX_ANGLE);
+
+      processDetection(trueAngleA, lastCm, now);
+    }
+  }
+
+  // 7. Gửi JSON RADAR_UPDATE định kỳ
+  if (now - lastBtJson >= BT_JSON_INTERVAL_MS) {
+    lastBtJson = now;
+    if (btConnected) {
+      sendRadarUpdateJson();
+    }
+  }
+
+  // 8. Cập nhật LCD mỗi 200ms
+  if (now - lastLcd >= LCD_INTERVAL_MS) {
+    lastLcd = now;
+    updateLcd();
+  }
+}
